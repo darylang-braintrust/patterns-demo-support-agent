@@ -7,6 +7,7 @@ this layer and construct instances directly.
 """
 
 import hashlib
+import os
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -20,6 +21,7 @@ from tau2.config import (
     DEFAULT_CHANNEL_EFFECTS_MODE,
     DEFAULT_SPEECH_EFFECTS_MODE,
     ELICITATION_DOMAINS,
+    RETAIL_RETURN_EXCHANGE_MODEL,
 )
 from tau2.data_model.elicitation import ElicitationConfig, ElicitationStrategy
 from tau2.data_model.language import CallContext, LanguageTaskInfo
@@ -152,6 +154,13 @@ def build_agent(
 
     domain_kwargs = {}
     domain = environment.get_domain_name()
+    if (
+        agent_name == "llm_agent"
+        and domain == "retail"
+        and language == "en"
+        and os.getenv("TAU2_ROUTE_RETAIL_RETURNS_EXCHANGES") == "1"
+    ):
+        domain_kwargs["return_exchange_model"] = RETAIL_RETURN_EXCHANGE_MODEL
     if domain in ELICITATION_DOMAINS:
         domain_kwargs["additional_stop_tool_names"] = frozenset({"end_call"})
         if audio_native_config is not None:

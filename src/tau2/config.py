@@ -33,6 +33,7 @@ DEFAULT_LLM_TEMPERATURE_AGENT = 0.0
 DEFAULT_LLM_TEMPERATURE_USER = 0.0
 DEFAULT_LLM_ARGS_AGENT = {"temperature": DEFAULT_LLM_TEMPERATURE_AGENT}
 DEFAULT_LLM_ARGS_USER = {"temperature": DEFAULT_LLM_TEMPERATURE_USER}
+RETAIL_RETURN_EXCHANGE_MODEL = "gpt-5.2-2025-12-11"
 
 # English elicitation defaults. Other domains retain the defaults above.
 ELICITATION_DOMAINS = frozenset({"intake"})
