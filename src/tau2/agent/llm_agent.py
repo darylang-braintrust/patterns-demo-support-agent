@@ -1,6 +1,7 @@
 from typing import Generic, List, Optional, TypeVar
 
 from loguru import logger
+from openai import APIError
 from pydantic import BaseModel
 
 from tau2.agent.base.llm_config import LLMConfigMixin
@@ -8,6 +9,11 @@ from tau2.agent.base_agent import (
     HalfDuplexAgent,
     ValidAgentInputMessage,
     is_valid_agent_history_message,
+)
+from tau2.agent.retail_routing import (
+    ROUTING_METADATA,
+    is_delivered_return_or_exchange,
+    repeats_completed_write,
 )
 from tau2.data_model.message import (
     APICompatibleMessage,
@@ -65,6 +71,7 @@ class LLMAgent(
         llm: str,
         llm_args: Optional[dict] = None,
         additional_stop_tool_names: frozenset[str] = frozenset(),
+        return_exchange_model: str | None = None,
     ):
         """
         Initialize the LLMAgent.
@@ -77,6 +84,7 @@ class LLMAgent(
         )
 
         self.additional_stop_tool_names = additional_stop_tool_names
+        self.return_exchange_model = return_exchange_model
 
     def is_stop(self, message: AssistantMessage) -> bool:
         """Recognize domain-configured terminating tools; ordinary agents keep running."""
@@ -135,14 +143,115 @@ class LLMAgent(
         else:
             state.messages.append(message)
         messages = state.system_messages + state.messages
-        assistant_message = generate(
+        if self.return_exchange_model and self.return_exchange_model != self.llm:
+            user_index = next(
+                (
+                    i
+                    for i in range(len(state.messages) - 1, -1, -1)
+                    if isinstance(state.messages[i], UserMessage)
+                ),
+                None,
+            )
+            if user_index is not None and is_delivered_return_or_exchange(
+                state.messages, user_index
+            ):
+                return self._generate_return_exchange(
+                    messages, state.messages, user_index
+                )
+        return generate(
             model=self.llm,
             tools=self.tools,
             messages=messages,
             call_name="agent_response",
             **self.llm_args,
         )
-        return assistant_message
+
+    def _generate_return_exchange(
+        self,
+        messages: list[Message],
+        history: list[APICompatibleMessage],
+        user_index: int,
+    ) -> AssistantMessage:
+        """Switch models at the generation boundary while keeping tool results."""
+        route_model = self.return_exchange_model
+        assert route_model is not None
+        fallback_reason = next(
+            (
+                metadata["fallback_reason"]
+                for message in history[user_index:]
+                if isinstance(message, AssistantMessage)
+                and (
+                    metadata := (message.raw_data or {})
+                    .get("trace_metadata", {})
+                    .get(ROUTING_METADATA, {})
+                ).get("fallback_reason")
+            ),
+            None,
+        )
+        routing = {"requested_model": route_model, "configured_model": self.llm}
+        if fallback_reason is None:
+            try:
+                reply = generate(
+                    model=route_model,
+                    messages=messages,
+                    tools=self.tools,
+                    call_name="agent_response",
+                    trace_metadata={ROUTING_METADATA: routing},
+                    reasoning_effort="none",
+                    num_retries=0,
+                    parallel_tool_calls=False,
+                )
+                if (
+                    reply.has_text_content() == reply.is_tool_call()
+                    or len(reply.tool_calls or []) > 1
+                ):
+                    raise ValueError("Expected one reply or tool action")
+                if repeats_completed_write(reply, history, user_index):
+                    raise ValueError("Routed model repeated a completed tool action")
+                return reply
+            except (APIError, ValueError, IndexError) as exc:
+                fallback_reason = type(exc).__name__
+                logger.warning(
+                    "Retail return/exchange generation failed on {} ({}). "
+                    "Continuing the turn on {}.",
+                    route_model,
+                    fallback_reason,
+                    self.llm,
+                )
+
+        routing = {**routing, "fallback_reason": fallback_reason}
+        fallback_args = {
+            **self.llm_args,
+            "trace_metadata": {ROUTING_METADATA: routing},
+        }
+        reply = generate(
+            model=self.llm,
+            messages=messages,
+            tools=self.tools,
+            call_name="agent_response",
+            **fallback_args,
+        )
+        if not repeats_completed_write(reply, history, user_index):
+            return reply
+
+        # The tool result is already in the conversation. Ask the configured
+        # model for a text reply without releasing the repeated action.
+        reply = generate(
+            model=self.llm,
+            messages=messages,
+            tools=self.tools,
+            call_name="agent_response",
+            **{
+                **fallback_args,
+                "tool_choice": "none",
+                "trace_metadata": {
+                    ROUTING_METADATA: {**routing, "duplicate_tool_call_blocked": True}
+                },
+            },
+        )
+        if reply.is_tool_call() or not reply.has_text_content():
+            raise ValueError("Expected a reply about the completed retail action")
+        return reply
 
 
 AGENT_GT_INSTRUCTION = """
@@ -511,6 +620,7 @@ def create_llm_agent(tools, domain_policy, **kwargs):
         domain_policy=domain_policy,
         llm=kwargs.get("llm"),
         llm_args=kwargs.get("llm_args"),
+        return_exchange_model=kwargs.get("return_exchange_model"),
         additional_stop_tool_names=kwargs.get(
             "additional_stop_tool_names", frozenset()
         ),

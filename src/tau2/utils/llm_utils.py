@@ -559,6 +559,7 @@ def generate(
     call_name: Optional[str] = None,
     response_model: type[BaseModel] | None = None,
     response_validation_retries: int = 0,
+    trace_metadata: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> UserMessage | AssistantMessage:
     """Generate a reply, retrying invalid structured responses in this boundary.
@@ -583,6 +584,7 @@ def generate(
             tools=tools,
             tool_choice=tool_choice,
             call_name=call_name,
+            trace_metadata=trace_metadata,
             **kwargs,
         )
         if response_model is None:
@@ -629,6 +631,7 @@ def _generate_once(
     tools: Optional[list[Tool]] = None,
     tool_choice: Optional[str] = None,
     call_name: Optional[str] = None,
+    trace_metadata: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> UserMessage | AssistantMessage:
     """
@@ -723,6 +726,7 @@ def _generate_once(
         logger.error(e)
         raise e
     generation_time_seconds = time.perf_counter() - start_time
+    actual_model = getattr(response, "model", None)
     cost = get_response_cost(response)
     usage = get_response_usage(response)
 
@@ -749,25 +753,32 @@ def _generate_once(
     ]
     tool_calls = tool_calls or None
 
+    raw_data = response.to_dict()
+    if trace_metadata is not None:
+        raw_data["trace_metadata"] = trace_metadata
+
     message = AssistantMessage(
         role="assistant",
         content=content,
         tool_calls=tool_calls,
         cost=cost,
         usage=usage,
-        raw_data=response.to_dict(),
+        raw_data=raw_data,
         generation_time_seconds=generation_time_seconds,
     )
 
     # Log complete LLM call (request + response)
     response_data = {
         "timestamp": datetime.now().isoformat(),
+        "model": actual_model,
         "content": content,
         "tool_calls": [tc.model_dump() for tc in tool_calls] if tool_calls else None,
         "cost": cost,
         "usage": usage,
         "generation_time_seconds": generation_time_seconds,
     }
+    if trace_metadata is not None:
+        response_data["metadata"] = trace_metadata
     # Add timestamp to request data
     request_data["timestamp"] = request_timestamp
     _write_llm_log(request_data, response_data, call_name=call_name)
